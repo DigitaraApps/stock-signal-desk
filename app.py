@@ -17,9 +17,9 @@ import plotly.graph_objects as go
 import streamlit as st
 from plotly.subplots import make_subplots
 
-from engine.plan import Settings, analyze, position_check
-from engine.providers import ET, TIMEFRAMES, fetch
-from engine.signals import INDICATOR_GROUPS
+from sd_plan import Settings, analyze, position_check
+from sd_providers import ET, TIMEFRAMES, fetch
+from sd_signals import INDICATOR_GROUPS
 
 st.set_page_config(page_title="Stock Signal Desk", page_icon="📈", layout="wide")
 
