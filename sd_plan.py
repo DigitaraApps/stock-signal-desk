@@ -212,7 +212,7 @@ def signal_history(df: pd.DataFrame, score: pd.Series, atr: pd.Series, s: Settin
                 stop, tg = e - r, [e + k * r for k in s.targets_r]
                 left, realised, hi_ = 1.0, 0.0, e
                 in_pos, entry_i = True, i + 1
-                marks.append(("buy", idx[i + 1], e))
+                marks.append(("buy", idx[i + 1], e, "BUY"))
             continue
         j = i
         if j < entry_i:
@@ -226,6 +226,7 @@ def signal_history(df: pd.DataFrame, score: pd.Series, atr: pd.Series, s: Settin
                 if left > 1 - (k + 1) / 3 + 1e-9 and h[j] >= t:
                     realised += (t - e) / r / 3
                     left -= 1 / 3
+                    marks.append(("tp", idx[j], t, f"T{k + 1} ⅓"))
                     stop = max(stop, e if k == 0 else e + r)
             stop = max(stop, hi_ - s.trail_atr * a[j]) if left < 1 else stop
             if sc[j] <= s.exit_threshold:
@@ -234,7 +235,8 @@ def signal_history(df: pd.DataFrame, score: pd.Series, atr: pd.Series, s: Settin
             realised += left * (exit_px - e) / r
             trades.append({"entry_time": idx[entry_i], "exit_time": idx[j], "entry": e, "exit": exit_px,
                            "R": realised, "reason": why})
-            marks.append(("sell", idx[j], exit_px))
+            lab = {"stop": "STOP" if left == 1 else "TRAIL", "signal": "EXIT"}[why]
+            marks.append(("stop" if why == "stop" else "exit", idx[j], exit_px, lab))
             in_pos = False
     t = pd.DataFrame(trades)
     out = {"trades": t, "marks": marks, "n": len(t)}

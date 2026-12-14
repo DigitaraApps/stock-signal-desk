@@ -15,10 +15,12 @@ import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
+import streamlit.components.v1 as components
+from pathlib import Path
 from plotly.subplots import make_subplots
 
 from sd_plan import Settings, analyze, position_check
-from sd_providers import ET, TIMEFRAMES, fetch
+from sd_providers import ET, TIMEFRAMES, fetch, latest_trade, patch_last
 from sd_signals import INDICATOR_GROUPS
 
 st.set_page_config(page_title="Stock Signal Desk", page_icon="📈", layout="wide")
@@ -58,7 +60,8 @@ with st.sidebar:
     c1, c2 = st.columns(2)
     timeframe = c1.selectbox("Timeframe", list(TIMEFRAMES), index=1,
                              help="1m = scalping, 5m/15m = day trading, 1h/1d = swing trading.")
-    refresh = c2.selectbox("Auto-refresh", ["Off", "15s", "30s", "60s", "5m"], index=2)
+    refresh = c2.selectbox("Refresh", ["1s (live)", "5s", "15s", "60s", "Off"], index=0,
+                           help="How often the price and signals update. 1s needs Alpaca data.")
     _provs = ["yahoo", "alpaca", "webull", "demo"]
     _default = os.environ.get("DEFAULT_PROVIDER", "yahoo")
     provider = st.selectbox("Data source", _provs, index=_provs.index(_default) if _default in _provs else 0,
@@ -84,16 +87,20 @@ with st.sidebar:
         my_high = st.number_input("Highest price since entry (optional)", 0.0, 1e6, 0.0, step=0.01, disabled=not hold)
 
     with st.expander("Chart"):
-        bars_shown = st.slider("Bars shown", 60, 600, 200, 20)
+        bars_shown = st.slider("Bars shown at start", 60, 600, 150, 10, help="Scroll or pinch the chart to see more.")
         overlays = st.multiselect("Overlays", ["EMA 20", "EMA 50", "SMA 200", "VWAP", "Bollinger"],
                                   default=["EMA 20", "EMA 50", "VWAP"])
         show_marks = st.checkbox("Show past signal entries/exits", value=True)
+        plan_choice = st.radio("Entry plan drawn on chart", ["Buy now", "Pullback", "Breakout"], horizontal=True)
 
     st.caption("Rule-based levels from technical indicators — for your own decisions, not financial advice.")
 
 S = Settings(entry_threshold=entry_th, exit_threshold=exit_th, stop_atr=stop_atr, trail_atr=trail_atr,
              weighting=weighting)
-REFRESH_S = {"Off": None, "15s": 15, "30s": 30, "60s": 60, "5m": 300}[refresh]
+REFRESH_S = {"1s (live)": 1, "5s": 5, "15s": 15, "60s": 60, "Off": None}[refresh]
+if provider == "yahoo" and REFRESH_S and REFRESH_S < 3:
+    REFRESH_S = 3          # Yahoo blocks clients that poll every second
+BAR_RELOAD_S = 60 if timeframe == "1d" else 15   # full bar history reload; live trades fill in between
 
 
 # ---------- data (cached per refresh bucket) ----------
@@ -103,7 +110,15 @@ def load(provider, symbol, timeframe, extended, bucket):
 
 
 def bucket() -> int:
-    return int(time.time() // (REFRESH_S or 60))
+    return int(time.time() // max(REFRESH_S or 60, BAR_RELOAD_S))
+
+
+@st.cache_data(ttl=1, show_spinner=False, max_entries=50)
+def live_trade(provider, symbol, sec):
+    try:
+        return latest_trade(provider, symbol)
+    except Exception:
+        return None
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
@@ -129,72 +144,88 @@ def shares_for(entry, stop):
     return int(min(q, account / entry))
 
 
-# ---------- chart ----------
-def price_chart(an, title):
-    df = an.df.iloc[-bars_shown:]
-    L = {k: v.reindex(df.index) for k, v in an.lines.items()}
-    sc = an.score.reindex(df.index)
-    fig = make_subplots(rows=5, cols=1, shared_xaxes=True, vertical_spacing=0.025,
-                        row_heights=[0.5, 0.1, 0.14, 0.13, 0.13],
-                        subplot_titles=("", "Volume", "Composite score", "RSI 14", "MACD histogram"))
-    fig.add_trace(go.Candlestick(x=df.index, open=df.open, high=df.high, low=df.low, close=df.close, name=title,
-                                 increasing=dict(line=dict(color=AQUA, width=1), fillcolor=AQUA),
-                                 decreasing=dict(line=dict(color=RED, width=1), fillcolor=RED)), 1, 1)
-    ov = {"EMA 20": ("ema20", BLUE), "EMA 50": ("ema50", ORANGE), "SMA 200": ("sma200", VIOLET),
-          "VWAP": ("vwap", YELLOW)}
+# ---------- live chart component ----------
+_live_chart = components.declare_component("live_chart", path=str(Path(__file__).parent / "live_chart"))
+
+
+def _t(ts) -> int:
+    """Chart time: epoch seconds shifted so the axis shows New York time."""
+    ts = pd.Timestamp(ts)
+    return int(ts.timestamp() + ts.utcoffset().total_seconds())
+
+
+def _series(idx, vals):
+    return [{"time": _t(t)} if not np.isfinite(v) else {"time": _t(t), "value": float(v)} for t, v in zip(idx, vals)]
+
+
+def chart_payload(an, live_info, pc=None):
+    MAXN = 700
+    d = an.df.iloc[-MAXN:]
+    idx = d.index
+    dec = 2 if an.levels["price"] >= 1 else 4
+    candles = [{"time": _t(t), "open": o, "high": h, "low": l, "close": c}
+               for t, o, h, l, c in zip(idx, d.open, d.high, d.low, d.close)]
+    volume = [{"time": _t(t), "value": float(v), "color": "rgba(0,184,148,.35)" if c >= o else "rgba(236,70,71,.35)"}
+              for t, v, o, c in zip(idx, d.volume, d.open, d.close)]
+    L = an.lines
+    ov = {"EMA 20": ("ema20", BLUE, 0), "EMA 50": ("ema50", ORANGE, 0), "SMA 200": ("sma200", VIOLET, 0),
+          "VWAP": ("vwap", YELLOW, 0)}
+    lines = {}
     for name in overlays:
         if name == "Bollinger":
             for k in ("bb_upper", "bb_lower"):
-                fig.add_trace(go.Scatter(x=df.index, y=L[k], name="Bollinger", line=dict(color=GRAY, width=1, dash="dot"),
-                                         showlegend=k == "bb_upper", hovertemplate="%{y:.2f}"), 1, 1)
+                lines[k] = {"color": GRAY, "width": 1, "style": 2, "data": _series(idx, L[k].reindex(idx).values)}
         else:
-            k, col = ov[name]
-            fig.add_trace(go.Scatter(x=df.index, y=L[k], name=name, line=dict(color=col, width=2),
-                                     hovertemplate="%{y:.2f}"), 1, 1)
-    # plan lines
-    p = an.plan["now"]
-    x0, x1 = df.index[max(0, len(df) - max(20, len(df) // 6))], df.index[-1]
-    levels = [("Entry", p["entry"], BLUE, "dash"), ("Stop", p["stop"], RED, "solid")] + \
-             [(f"T{i + 1}", t, AQUA, "dash") for i, t in enumerate(p["targets"])]
-    for lab, y, col, dash in levels:
-        fig.add_shape(type="line", x0=x0, x1=x1, y0=y, y1=y, line=dict(color=col, width=2, dash=dash), row=1, col=1)
-        fig.add_annotation(x=x1, y=y, text=f" {lab} {y:,.2f}", showarrow=False, xanchor="left",
-                           font=dict(size=11, color=INK), row=1, col=1)
+            k, col, sty = ov[name]
+            lines[k] = {"color": col, "width": 2, "style": sty, "data": _series(idx, L[k].reindex(idx).values)}
+
+    # ----- entry / exit levels drawn on the price axis -----
+    levels = []
+    if pc:
+        levels += [{"price": my_entry, "color": VIOLET, "width": 2, "style": 0, "title": "MY ENTRY"},
+                   {"price": pc["active_stop"], "color": RED, "width": 2, "style": 0, "title": "STOP (active)"}]
+        for i, t in enumerate(pc["targets"]):
+            done = (i + 1) in pc["hit"]
+            levels.append({"price": t, "color": AQUA, "width": 1 if done else 2, "style": 1 if done else 2,
+                           "title": f"T{i + 1} {'✓' if done else ('sell ⅓' if i < 2 else 'trail')}"})
+    else:
+        key = {"Buy now": "now", "Pullback": "pullback", "Breakout": "breakout"}[plan_choice]
+        br = an.plan.get(key) or an.plan["now"]
+        go_ = an.state == "BUY SETUP"
+        ent_title = {"now": "BUY NOW", "pullback": "BUY LIMIT", "breakout": "BUY STOP"}[key if an.plan.get(key) else "now"]
+        levels += [{"price": br["entry"], "color": BLUE, "width": 2, "style": 0 if go_ else 2,
+                    "title": ent_title if go_ else f"{ent_title} (wait)"},
+                   {"price": br["stop"], "color": RED, "width": 2, "style": 0, "title": "STOP"}]
+        for i, t in enumerate(br["targets"]):
+            levels.append({"price": t, "color": AQUA, "width": 2, "style": 2,
+                           "title": f"T{i + 1} {'sell ⅓' if i < 2 else 'trail'}"})
+
+    # ----- markers: past signals + the current call -----
+    marks = []
     if show_marks:
-        for kind, sym, col in (("buy", "triangle-up", AQUA), ("sell", "triangle-down", RED)):
-            pts = [(t, px) for k, t, px in an.history["marks"] if k == kind and t >= df.index[0]]
-            if pts:
-                fig.add_trace(go.Scatter(x=[t for t, _ in pts], y=[px for _, px in pts], mode="markers",
-                                         name=f"Past {kind}", marker=dict(symbol=sym, size=11, color=col,
-                                                                           line=dict(color="white", width=1.5))), 1, 1)
-    vol_col = np.where(df.close >= df.open, AQUA, RED)
-    fig.add_trace(go.Bar(x=df.index, y=df.volume, marker_color=vol_col, name="Volume", showlegend=False,
-                         hovertemplate="%{y:,.0f}"), 2, 1)
-    fig.add_trace(go.Scatter(x=df.index, y=sc, name="Score", line=dict(color=BLUE, width=2), showlegend=False,
-                             hovertemplate="%{y:+.3f}"), 3, 1)
-    for y, d in ((S.entry_threshold, "dash"), (S.exit_threshold, "dot"), (0, "solid")):
-        fig.add_hline(y=y, line=dict(color=GRAY, width=1, dash=d), row=3, col=1)
-    fig.add_trace(go.Scatter(x=df.index, y=L["rsi"], name="RSI", line=dict(color=VIOLET, width=2), showlegend=False,
-                             hovertemplate="%{y:.1f}"), 4, 1)
-    for y in (30, 70):
-        fig.add_hline(y=y, line=dict(color=GRAY, width=1, dash="dot"), row=4, col=1)
-    h = L["macd_hist"]
-    fig.add_trace(go.Bar(x=df.index, y=h, marker_color=np.where(h >= 0, BLUE, RED), name="MACD hist",
-                         showlegend=False, hovertemplate="%{y:+.3f}"), 5, 1)
-    fig.update_layout(template="plotly_white", height=900, margin=dict(l=10, r=90, t=30, b=10),
-                      hovermode="x unified", xaxis_rangeslider_visible=False,
-                      legend=dict(orientation="h", y=1.03, x=0), font=dict(color=INK))
-    fig.update_xaxes(showgrid=False, linecolor="#d0d0d0")
-    fig.update_yaxes(gridcolor="#eeeeee", zeroline=False, tickfont=dict(color=INK2))
-    for ann in fig.layout.annotations:
-        if ann.text in ("Volume", "Composite score", "RSI 14", "MACD histogram"):
-            ann.update(font=dict(size=12, color=INK2), x=0, xanchor="left")
-    if provider != "demo":
-        rb = [dict(bounds=["sat", "mon"])]
-        if timeframe != "1d" and not extended:
-            rb.append(dict(bounds=[16, 9.5], pattern="hour"))
-        fig.update_xaxes(rangebreaks=rb)
-    return fig
+        t0 = idx[0]
+        style = {"buy": ("belowBar", AQUA, "arrowUp"), "tp": ("aboveBar", AQUA, "circle"),
+                 "stop": ("aboveBar", RED, "arrowDown"), "exit": ("aboveBar", ORANGE, "arrowDown")}
+        for kind, t, px, lab in an.history["marks"]:
+            if t >= t0:
+                pos, col, shp = style[kind]
+                marks.append({"time": _t(t), "position": pos, "color": col, "shape": shp, "text": lab})
+    last_t = _t(idx[-1])
+    if an.state == "BUY SETUP":
+        marks.append({"time": last_t, "position": "belowBar", "color": "#0aac23", "shape": "arrowUp", "text": "BUY SETUP", "size": 2})
+    elif an.state == "AVOID / EXIT":
+        marks.append({"time": last_t, "position": "aboveBar", "color": "#dc3c3d", "shape": "arrowDown", "text": "EXIT / AVOID", "size": 2})
+    if pc and any(l == "EXIT" for l, _ in pc["warnings"]):
+        marks.append({"time": last_t, "position": "aboveBar", "color": "#dc3c3d", "shape": "arrowDown", "text": "SELL", "size": 2})
+    marks.sort(key=lambda m: m["time"])
+
+    return {
+        "key": f"{symbol}|{timeframe}|{provider}|{extended}", "symbol": symbol, "tf": timeframe, "decimals": dec,
+        "candles": candles, "volume": volume, "lines": lines, "levels": levels, "markers": marks,
+        "score": _series(idx, an.score.reindex(idx).values), "rsi": _series(idx, L["rsi"].reindex(idx).values),
+        "thresholds": {"entry": S.entry_threshold, "exit": S.exit_threshold},
+        "bars_visible": bars_shown, "height_main": 520, "live": live_info,
+    }
 
 
 def state_banner(an):
@@ -226,15 +257,31 @@ tab_live, tab_ind, tab_scan, tab_hist, tab_help = st.tabs(
 
 @st.fragment(run_every=REFRESH_S)
 def live_view():
+    mins = TIMEFRAMES[timeframe]["minutes"]
     try:
         df = load(provider, symbol, timeframe, extended, bucket())
-        an = analyze(df, S, symbol)
     except Exception as e:
         st.error(f"Couldn't load {symbol}: {e}")
         return
+    # ---- fold in the latest trade (every refresh) ----
+    now = pd.Timestamp.now(tz=ET)
+    tr = None
+    if provider == "demo":
+        w = st.session_state.setdefault("demo_walk", {})
+        k = (symbol, timeframe)
+        w[k] = w.get(k, 0.0) + float(np.random.normal(0, 0.0006))
+        tr = (float(df["close"].iloc[-1]) * float(np.exp(w[k])), now)
+    elif REFRESH_S:
+        tr = live_trade(provider, symbol, int(time.time()))
+    if tr:
+        df = patch_last(df, tr[0], tr[1], mins, timeframe)
+    try:
+        an = analyze(df, S, symbol)
+    except Exception as e:
+        st.error(f"Couldn't analyse {symbol}: {e}")
+        return
     st.session_state.analysis = an
 
-    # state change notification
     key = f"{symbol}:{timeframe}"
     prev = st.session_state.setdefault("states", {}).get(key)
     if prev and prev != an.state:
@@ -242,27 +289,55 @@ def live_view():
     st.session_state.states[key] = an.state
 
     price = an.levels["price"]
-    last_t = an.levels["time"]
     d = an.df
-    prev_close = d["close"][d.index.date < last_t.date()].iloc[-1] if (d.index.date < last_t.date()).any() else d["close"].iloc[0]
-    h1, h2, h3, h4 = st.columns([1.4, 1, 1, 1.4])
-    h1.metric(f"{symbol} · {timeframe}", fmt(price), f"{(price / prev_close - 1) * 100:+.2f}% today")
-    h2.metric("Composite score", f"{an.score.iloc[-1]:+.3f}", f"{an.score.iloc[-1] - an.score.iloc[-2]:+.3f} last bar")
-    h3.metric("ATR (avg bar range)", f"{fmt(an.plan['atr'])} · {an.plan['atr'] / price * 100:.2f}%",
-              help="Average true range over 14 bars — how far price typically moves per bar. Stops and targets scale with it.")
+    today = d.index[-1].date()
+    prior = d["close"][d.index.date < today]
+    prev_close = prior.iloc[-1] if len(prior) else d["close"].iloc[0]
+    trade_t = tr[1] if tr else d.index[-1]
+    age = (now - trade_t).total_seconds()
+    is_live = bool(tr) and age < 120 and provider != "demo"
+    if provider == "demo":
+        status = f"FAKE demo prices · {now:%H:%M:%S} ET"
+    elif is_live:
+        status = f"LIVE · last trade {trade_t:%H:%M:%S} ET · updated {now:%H:%M:%S}"
+    elif tr:
+        status = f"Market closed or no trades · last trade {trade_t:%a %H:%M} ET"
+    else:
+        status = (f"Delayed: bars only (no live trades from {provider}) · last bar {d.index[-1]:%H:%M} ET · "
+                  f"updated {now:%H:%M:%S}")
+    col, icon = STATE_STYLE.get(an.state, (GRAY, "■"))
+    live_info = {"price_str": fmt(price, 2 if price >= 1 else 4), "change": float(price / prev_close - 1),
+                 "change_str": f"{(price / prev_close - 1) * 100:+.2f}% today", "state": f"{icon} {an.state}",
+                 "state_color": col, "status": status, "live": is_live or provider == "demo"}
+
+    pc = position_check(an, my_entry, S, my_high or None) if (hold and my_entry > 0) else None
+
+    st.markdown(f"<div style='color:{INK2};font-size:15px;margin:-4px 0 6px'>{an.state_detail}</div>",
+                unsafe_allow_html=True)
+    _live_chart(data=chart_payload(an, live_info, pc), key="live_chart", default=None)
+    if provider == "yahoo":
+        st.caption("Yahoo updates every 3 s at most and can lag. For true 1-second updates, choose Alpaca IEX.")
+
+    m1, m2, m3 = st.columns(3)
+    m1.metric("Composite score", f"{an.score.iloc[-1]:+.3f}", f"{an.score.iloc[-1] - an.score.iloc[-2]:+.3f} vs prior bar")
+    m2.metric("ATR (avg bar range)", f"{fmt(an.plan['atr'])} · {an.plan['atr'] / price * 100:.2f}%")
     mc = market_context(provider, int(time.time() // 3600))
     if mc:
-        h4.metric("Market (SPY daily)", "Uptrend ✅" if mc["above_200"] else "Downtrend ⛔",
-                  f"{mc['day_pct']:+.2f}% today", help="SPY above/below its 200-day average.")
-    stale_min = (pd.Timestamp.now(tz=ET) - last_t).total_seconds() / 60
-    src = "FAKE demo data" if provider == "demo" else provider.capitalize()
-    st.caption(f"Last bar {last_t:%Y-%m-%d %H:%M} ET · source: {src} · refreshed {datetime.now(tz=last_t.tz):%H:%M:%S} ET"
-               + (f" · ⚠ last bar is {stale_min:.0f} min old (market closed or feed delayed)"
-                  if stale_min > 3 * TIMEFRAMES[timeframe]["minutes"] and timeframe != "1d" else ""))
+        m3.metric("Market (SPY daily)", "Uptrend ✅" if mc["above_200"] else "Downtrend ⛔", f"{mc['day_pct']:+.2f}% today")
+        if not mc["above_200"] and an.state == "BUY SETUP":
+            st.warning("Broad market is below its 200-day average — the bot would skip new longs here.")
 
-    state_banner(an)
-    if mc and not mc["above_200"] and an.state == "BUY SETUP":
-        st.warning("Broad market is below its 200-day average — the bot would skip new longs here.")
+    if pc:
+        st.markdown("#### My position")
+        with st.container(border=True):
+            k = st.columns(4)
+            k[0].metric("P&L", f"{pc['pnl_pct']:+.2f}%", f"{pc['r_now']:+.2f} R")
+            k[1].metric("Active stop", fmt(pc["active_stop"]))
+            k[2].metric("Targets hit", ", ".join(f"T{i}" for i in pc["hit"]) or "none")
+            k[3].metric("Next target", fmt(next((t for t in pc["targets"] if t > price), None)))
+            st.markdown(f"**{pc['action']}**")
+            for lvl, msg in pc["warnings"]:
+                (st.error if lvl == "EXIT" else st.warning)(f"{lvl}: {msg}")
 
     st.markdown("#### Entry points")
     c = st.columns(3)
@@ -276,21 +351,6 @@ def live_view():
         f"**Profit-taking plan:** sell ⅓ at T1 and move the stop to breakeven · sell ⅓ at T2 · trail the last ⅓ "
         f"with a {S.trail_atr:g}×ATR stop (now {fmt(an.plan['trail_stop'])}) or exit when the score drops below "
         f"{S.exit_threshold:+.2f}.")
-
-    if hold and my_entry > 0:
-        pc = position_check(an, my_entry, S, my_high or None)
-        st.markdown("#### My position")
-        with st.container(border=True):
-            k = st.columns(4)
-            k[0].metric("P&L", f"{pc['pnl_pct']:+.2f}%", f"{pc['r_now']:+.2f} R")
-            k[1].metric("Active stop", fmt(pc["active_stop"]))
-            k[2].metric("Targets hit", ", ".join(f"T{i}" for i in pc["hit"]) or "none")
-            k[3].metric("Next target", fmt(next((t for t in pc["targets"] if t > price), None)))
-            st.markdown(f"**{pc['action']}**")
-            for lvl, msg in pc["warnings"]:
-                (st.error if lvl == "EXIT" else st.warning)(f"{lvl}: {msg}")
-
-    st.plotly_chart(price_chart(an, symbol), width="stretch", config={"displaylogo": False})
     lv = st.columns(2)
     lv[0].markdown("**Resistance above:** " + (" · ".join(fmt(x) for x in an.levels["resistance"][:4]) or "none nearby"))
     lv[1].markdown("**Support below:** " + (" · ".join(fmt(x) for x in an.levels["support"][:4]) or "none nearby"))
@@ -339,7 +399,7 @@ with tab_scan:
     wl = st.text_input("Watchlist (comma-separated)", value="NVDA, AMD, MU, AAPL, MSFT, META, TSLA, SOFI, MSTR, PLTR")
     syms = [x.strip().upper() for x in wl.split(",") if x.strip()]
 
-    @st.fragment(run_every=REFRESH_S if REFRESH_S and REFRESH_S >= 60 else (60 if REFRESH_S else None))
+    @st.fragment(run_every=60 if REFRESH_S else None)
     def scanner():
         out = []
         prog = st.progress(0.0, text="Scanning…")

@@ -11,6 +11,7 @@ with columns open, high, low, close, volume — oldest first.
 from __future__ import annotations
 
 import os
+import time
 from datetime import datetime, timedelta, timezone
 
 import numpy as np
@@ -151,3 +152,53 @@ def _secret(name: str) -> str | None:
         return st.secrets.get(name)
     except Exception:
         return None
+
+
+# ---------------- latest trade (for 1-second updates) ----------------
+def latest_trade(provider: str, symbol: str) -> tuple[float, pd.Timestamp] | None:
+    """Most recent trade price and time. Returns None if the source can't provide one."""
+    symbol = symbol.strip().upper()
+    if provider == "alpaca":
+        import requests
+        key = os.environ.get("ALPACA_API_KEY") or _secret("ALPACA_API_KEY")
+        sec = os.environ.get("ALPACA_API_SECRET") or _secret("ALPACA_API_SECRET")
+        if not (key and sec):
+            return None
+        r = requests.get(f"https://data.alpaca.markets/v2/stocks/{symbol}/trades/latest",
+                         params={"feed": "iex"}, timeout=5,
+                         headers={"APCA-API-KEY-ID": key, "APCA-API-SECRET-KEY": sec})
+        if r.status_code != 200:
+            return None
+        t = r.json().get("trade") or {}
+        if "p" not in t:
+            return None
+        return float(t["p"]), pd.Timestamp(t["t"]).tz_convert(ET)
+    if provider == "yahoo":
+        import yfinance as yf
+        fi = yf.Ticker(symbol).fast_info
+        p = fi.get("last_price") if hasattr(fi, "get") else fi["last_price"]
+        return (float(p), pd.Timestamp.now(tz=ET)) if p else None
+    return None   # demo / webull: the app simulates or relies on bar refreshes
+
+
+def patch_last(df: pd.DataFrame, price: float, ts: pd.Timestamp, minutes: int, timeframe: str) -> pd.DataFrame:
+    """Fold a live trade into the bar series: extend the forming bar, or start a new one."""
+    if df.empty or not np.isfinite(price):
+        return df
+    df = df.copy()
+    last_t = df.index[-1]
+    if timeframe == "1d":
+        same = ts.date() == last_t.date()
+        new_t = ts.normalize()
+    else:
+        start = ts.floor(f"{minutes}min")
+        same = start <= last_t
+        new_t = start
+    if same or ts < last_t:
+        i = df.index[-1]
+        df.at[i, "close"] = price
+        df.at[i, "high"] = max(df.at[i, "high"], price)
+        df.at[i, "low"] = min(df.at[i, "low"], price)
+    else:
+        df.loc[new_t] = {"open": price, "high": price, "low": price, "close": price, "volume": 0.0}
+    return df
