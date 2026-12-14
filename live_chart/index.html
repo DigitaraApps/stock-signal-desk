@@ -1,0 +1,178 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  html, body { margin: 0; padding: 0; background: #fff; font-family: "Source Sans Pro", "Segoe UI", system-ui, sans-serif; color: #191919; }
+  #head { display: flex; align-items: baseline; gap: 14px; flex-wrap: wrap; padding: 4px 2px 8px; }
+  #px { font-size: 30px; font-weight: 700; font-variant-numeric: tabular-nums; }
+  #chg { font-size: 15px; font-variant-numeric: tabular-nums; }
+  #badge { font-size: 14px; font-weight: 700; padding: 3px 10px; border-radius: 4px; color: #fff; }
+  #upd { margin-left: auto; font-size: 13px; color: #666; font-variant-numeric: tabular-nums; }
+  .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: #0aac23; margin-right: 6px; vertical-align: 1px; }
+  .dot.on { animation: pulse 1s ease-out; }
+  .dot.off { background: #9c9c9c; }
+  @keyframes pulse { 0% { box-shadow: 0 0 0 0 rgba(10,172,35,.6); } 100% { box-shadow: 0 0 0 8px rgba(10,172,35,0); } }
+  .pane { position: relative; border-top: 1px solid #eee; }
+  .lab { position: absolute; left: 8px; top: 4px; z-index: 3; font-size: 12px; color: #666; pointer-events: none; background: rgba(255,255,255,.85); padding: 1px 4px; border-radius: 3px; }
+  #legend { font-size: 13px; color: #191919; font-variant-numeric: tabular-nums; }
+  #legend b { font-weight: 700; }
+  #err { color: #dc3c3d; font-size: 14px; padding: 8px; display: none; }
+</style>
+</head>
+<body>
+<div id="head">
+  <span id="px">–</span><span id="chg"></span><span id="badge"></span>
+  <span id="upd"><span class="dot off" id="dot"></span><span id="updtxt">waiting for data…</span></span>
+</div>
+<div id="err"></div>
+<div class="pane" id="p1"><div class="lab" id="legend"></div></div>
+<div class="pane" id="p2"><div class="lab">Composite score · dashed = entry line · dotted = exit line</div></div>
+<div class="pane" id="p3"><div class="lab">RSI 14</div></div>
+
+<script>
+// ---------- Streamlit component protocol (no npm needed) ----------
+function sendToStreamlit(type, data) {
+  window.parent.postMessage(Object.assign({ isStreamlitMessage: true, type: type }, data), "*");
+}
+function setHeight() { sendToStreamlit("streamlit:setFrameHeight", { height: document.body.scrollHeight + 4 }); }
+
+// ---------- load the chart library (CDN with fallback) ----------
+function loadScript(src) {
+  return new Promise((ok, bad) => { const s = document.createElement("script"); s.src = src; s.onload = ok; s.onerror = bad; document.head.appendChild(s); });
+}
+const LIB = [
+  "https://cdn.jsdelivr.net/npm/lightweight-charts@4.2.3/dist/lightweight-charts.standalone.production.js",
+  "https://unpkg.com/lightweight-charts@4.2.3/dist/lightweight-charts.standalone.production.js",
+];
+let libReady = (async () => {
+  for (const u of LIB) { try { await loadScript(u); return true; } catch (e) {} }
+  const el = document.getElementById("err"); el.style.display = "block";
+  el.textContent = "Couldn't load the chart library (check your internet / ad-blocker).";
+  return false;
+})();
+
+// ---------- charts ----------
+const C = { blue: "#257de0", orange: "#f47230", aqua: "#00b894", yellow: "#f2a600", violet: "#6a4ce2", red: "#ec4647", gray: "#9c9c9c", grid: "#f0f0f0", ink2: "#666666" };
+let main, score, rsi, candle, vol, scoreS, rsiS, lineS = {}, priceLines = [], scoreLines = [], lastKey = null, built = false, syncing = false;
+
+function baseOpts(h, showTime) {
+  return {
+    height: h, layout: { background: { color: "#ffffff" }, textColor: C.ink2, fontSize: 12 },
+    grid: { vertLines: { color: C.grid }, horzLines: { color: C.grid } },
+    rightPriceScale: { borderColor: "#e0e0e0", minimumWidth: 78 },
+    timeScale: { borderColor: "#e0e0e0", timeVisible: true, secondsVisible: false, visible: showTime, rightOffset: 6 },
+    crosshair: { mode: 0 }, handleScale: { axisPressedMouseMove: { time: true, price: true } },
+  };
+}
+
+function build(a) {
+  const LC = window.LightweightCharts;
+  const w = document.body.clientWidth;
+  main = LC.createChart(document.getElementById("p1"), Object.assign(baseOpts(a.height_main, false), { width: w }));
+  score = LC.createChart(document.getElementById("p2"), Object.assign(baseOpts(120, false), { width: w }));
+  rsi = LC.createChart(document.getElementById("p3"), Object.assign(baseOpts(110, true), { width: w }));
+  candle = main.addCandlestickSeries({ upColor: C.aqua, downColor: C.red, wickUpColor: C.aqua, wickDownColor: C.red, borderVisible: false, priceLineVisible: true, priceLineWidth: 1 });
+  vol = main.addHistogramSeries({ priceScaleId: "vol", priceFormat: { type: "volume" }, lastValueVisible: false, priceLineVisible: false });
+  main.priceScale("vol").applyOptions({ scaleMargins: { top: 0.82, bottom: 0 } });
+  scoreS = score.addLineSeries({ color: C.blue, lineWidth: 2, priceLineVisible: false });
+  rsiS = rsi.addLineSeries({ color: C.violet, lineWidth: 2, priceLineVisible: false });
+  [70, 30].forEach(v => rsiS.createPriceLine({ price: v, color: C.gray, lineWidth: 1, lineStyle: 1, axisLabelVisible: true, title: "" }));
+  // keep the three panes scrolled/zoomed together
+  const charts = [main, score, rsi];
+  charts.forEach(ch => ch.timeScale().subscribeVisibleLogicalRangeChange(r => {
+    if (syncing || !r) return; syncing = true;
+    charts.forEach(o => { if (o !== ch) o.timeScale().setVisibleLogicalRange(r); });
+    syncing = false;
+  }));
+  main.subscribeCrosshairMove(p => legend(p && p.seriesData ? p.seriesData.get(candle) : null));
+  window.addEventListener("resize", () => { const w2 = document.body.clientWidth; charts.forEach(ch => ch.applyOptions({ width: w2 })); });
+  built = true;
+}
+
+let lastArgs = null;
+function legend(bar) {
+  const a = lastArgs; if (!a) return;
+  const b = bar || a.candles[a.candles.length - 1]; if (!b) return;
+  const f = v => v.toFixed(a.decimals);
+  document.getElementById("legend").innerHTML =
+    `<b>${a.symbol}</b> · ${a.tf} &nbsp; O ${f(b.open)} &nbsp;H ${f(b.high)} &nbsp;L ${f(b.low)} &nbsp;C <b>${f(b.close)}</b>`;
+}
+
+function keepRange(chart, n, fn) {
+  const ts = chart.timeScale();
+  const r = ts.getVisibleLogicalRange();
+  fn();
+  if (r) {
+    const atEdge = r.to >= n - 3;
+    const newN = lastArgs.candles.length;
+    const shift = atEdge ? newN - n : 0;
+    ts.setVisibleLogicalRange({ from: r.from + shift, to: r.to + shift });
+  }
+}
+
+function render(a) {
+  if (!window.LightweightCharts) return;
+  if (!built) build(a);
+  const prevN = lastArgs ? lastArgs.candles.length : 0;
+  lastArgs = a;
+  const fresh = a.key !== lastKey;
+
+  const apply = () => {
+    candle.setData(a.candles);
+    vol.setData(a.volume);
+    // overlays: create/remove as needed
+    Object.keys(lineS).forEach(k => { if (!a.lines[k]) { main.removeSeries(lineS[k]); delete lineS[k]; } });
+    Object.entries(a.lines).forEach(([k, L]) => {
+      if (!lineS[k]) lineS[k] = main.addLineSeries({ color: L.color, lineWidth: L.width || 2, lineStyle: L.style || 0, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false });
+      lineS[k].setData(L.data);
+    });
+    scoreS.setData(a.score);
+    rsiS.setData(a.rsi);
+  };
+  if (fresh) {
+    apply();
+    const n = a.candles.length;
+    const r = { from: Math.max(0, n - a.bars_visible), to: n + 5 };
+    [main, score, rsi].forEach(ch => ch.timeScale().setVisibleLogicalRange(r));
+    lastKey = a.key;
+  } else {
+    keepRange(main, prevN, apply);
+  }
+
+  // entry / stop / target lines
+  priceLines.forEach(pl => candle.removePriceLine(pl)); priceLines = [];
+  a.levels.forEach(L => priceLines.push(candle.createPriceLine({
+    price: L.price, color: L.color, lineWidth: L.width || 2, lineStyle: L.style || 0, axisLabelVisible: true, title: L.title,
+  })));
+  scoreLines.forEach(pl => scoreS.removePriceLine(pl)); scoreLines = [];
+  scoreLines.push(scoreS.createPriceLine({ price: a.thresholds.entry, color: C.aqua, lineWidth: 1, lineStyle: 2, title: "entry" }));
+  scoreLines.push(scoreS.createPriceLine({ price: a.thresholds.exit, color: C.red, lineWidth: 1, lineStyle: 1, title: "exit" }));
+  scoreLines.push(scoreS.createPriceLine({ price: 0, color: C.gray, lineWidth: 1, lineStyle: 0, title: "" }));
+
+  candle.setMarkers(a.markers);
+
+  // header
+  const L = a.live;
+  document.getElementById("px").textContent = L.price_str;
+  const chg = document.getElementById("chg"); chg.textContent = L.change_str; chg.style.color = L.change >= 0 ? "#0aac23" : "#dc3c3d";
+  const badge = document.getElementById("badge"); badge.textContent = L.state; badge.style.background = L.state_color;
+  document.getElementById("updtxt").textContent = L.status;
+  const dot = document.getElementById("dot");
+  dot.className = "dot " + (L.live ? "" : "off");
+  if (L.live) { void dot.offsetWidth; dot.classList.add("on"); }
+  legend(null);
+  setHeight();
+}
+
+window.addEventListener("message", async (ev) => {
+  if (!ev.data || ev.data.type !== "streamlit:render") return;
+  await libReady;
+  try { render(ev.data.args.data); }
+  catch (e) { const el = document.getElementById("err"); el.style.display = "block"; el.textContent = "Chart error: " + e.message; setHeight(); }
+});
+sendToStreamlit("streamlit:componentReady", { apiVersion: 1 });
+setHeight();
+</script>
+</body>
+</html>
