@@ -1,0 +1,7 @@
+streamlit>=1.50
+plotly>=5.20
+pandas>=2.0
+numpy>=1.24
+yfinance>=0.2.50
+requests>=2.31
+webull-openapi-python-sdk>=3.1   # optional: only for the Webull data source
